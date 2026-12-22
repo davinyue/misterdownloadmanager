@@ -11,7 +11,8 @@
 //! that file as yt-dlp's own downloaders join it ([`crate::pieces`]).
 //!
 //! What the engine can't download stays yt-dlp's to download ([`Helper`]): a live stream still
-//! being recorded, a protocol other than HTTP (RTMP, RTSP, MMS, FTP…), protected streams.
+//! being recorded, a protocol other than HTTP (RTMP, RTSP, MMS, FTP…), protected streams, and a
+//! stream whose site refuses MDM's own connection and the browser-like one too (#3370).
 //!
 //! A stream's address is signed and expires (YouTube's after six hours). The engine asks for
 //! today's one when it dies, or when a download continues after a restart, through
@@ -46,6 +47,10 @@ pub enum Helper {
     Protected,
     /// yt-dlp gave no address (or no file name) to download it from.
     NoAddress,
+    /// The site refused the stream's playlist or its first pieces to MDM's own connection and to
+    /// the browser-like one (#3370: a bot check that tells programs by their connection, which
+    /// yt-dlp's own fetch got past before 0.6.0): what was refused, in English.
+    Refused(String),
 }
 
 impl Helper {
@@ -57,6 +62,7 @@ impl Helper {
             Helper::Protocol(p) => format!("its protocol ({p})"),
             Helper::Protected => "a protected stream".into(),
             Helper::NoAddress => "yt-dlp gave no address for it".into(),
+            Helper::Refused(what) => format!("the site refused MDM's connection ({what})"),
         }
     }
 }
@@ -159,6 +165,29 @@ fn wait_until(at: Option<u64>, note: &dyn Fn(String), stopped: &dyn Fn() -> bool
 
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// A page's length in seconds, when yt-dlp says (none for a live stream).
+fn seconds(v: &Value) -> Option<f64> {
+    v.get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// A stream's size from its bitrate (yt-dlp's `tbr`; `abr` only for a stream that is sound
+/// alone, whose `vcodec` is `none`: a picture's stream saying only its sound's rate would be
+/// reckoned a tenth of its size) and the page's length, when yt-dlp gives no size: an HLS
+/// stream's BANDWIDTH is often all a site says (#2980). As the Download video window's estimate
+/// (`resolve::estimate`), so the progress has a total from the start instead of only once every
+/// stream has begun.
+fn by_bitrate(f: &Value, duration: Option<f64>) -> Option<u64> {
+    let sound_only = text(f, "vcodec") == Some("none");
+    let rate = f
+        .get("tbr")
+        .and_then(Value::as_f64)
+        .or_else(|| f.get("abr").and_then(Value::as_f64).filter(|_| sound_only))
+        .filter(|r| r.is_finite() && *r > 0.0)?;
+    Some(crate::resolve::estimate(duration?, rate)).filter(|n| *n > 0)
 }
 
 fn number(v: &Value, key: &str) -> Option<u64> {
@@ -306,7 +335,7 @@ fn protocol_of(f: &Value) -> String {
 }
 
 /// Format `f` as the engine downloads it into `path`, or why yt-dlp downloads it.
-fn stream(f: &Value, path: PathBuf) -> Result<Stream, Helper> {
+fn stream(f: &Value, path: PathBuf, duration: Option<f64>) -> Result<Stream, Helper> {
     if f.get("has_drm").and_then(Value::as_bool) == Some(true) {
         return Err(Helper::Protected);
     }
@@ -350,7 +379,9 @@ fn stream(f: &Value, path: PathBuf) -> Result<Stream, Helper> {
     Ok(Stream {
         format_id: text(f, "format_id").unwrap_or("0").to_owned(),
         path,
-        size: exact.or_else(|| number(f, "filesize_approx")),
+        size: exact
+            .or_else(|| number(f, "filesize_approx"))
+            .or_else(|| by_bitrate(f, duration)),
         exact: exact.is_some(),
         url,
         headers: headers_of(f),
@@ -376,16 +407,17 @@ pub fn plan(selected: &Value) -> Result<Plan, Helper> {
         .map(PathBuf::from)
         .ok_or(Helper::NoAddress)?;
     let merged = text(selected, "ext").unwrap_or("");
+    let duration = seconds(selected);
     let streams = match selected.get("requested_formats").and_then(Value::as_array) {
         Some(formats) if !formats.is_empty() => formats
             .iter()
             .map(|f| {
                 let id = text(f, "format_id").unwrap_or("0");
                 let ext = text(f, "ext").unwrap_or(merged);
-                stream(f, stream_path(&output, merged, id, ext))
+                stream(f, stream_path(&output, merged, id, ext), duration)
             })
             .collect::<Result<Vec<_>, _>>()?,
-        _ => vec![stream(selected, output.clone())?],
+        _ => vec![stream(selected, output.clone(), duration)?],
     };
     Ok(Plan { output, streams })
 }
@@ -404,7 +436,9 @@ pub fn format_of<'a>(selected: &'a Value, id: &str) -> Option<&'a Value> {
 
 /// A format as yt-dlp gives it (a look-up's, again): its stream (no file of its own).
 pub fn stream_of(format: &Value) -> Option<Stream> {
-    stream(format, PathBuf::new()).ok()
+    // Its callers take its address and headers; a size estimated here would only change the
+    // part server's read-ahead hint (#2980's review), so none.
+    stream(format, PathBuf::new(), None).ok()
 }
 
 fn header_map(headers: &[(String, String)]) -> HeaderMap {
@@ -539,6 +573,9 @@ pub struct Current {
     limiter: Arc<mdm_engine::limiter::Limiter>,
     /// An engine download is under way or ending: its resume state isn't saved yet.
     busy: AtomicBool,
+    /// Part files a program (a player Preview opened) held as their stream's pieces were all
+    /// in: copied to the stream's file instead, each left to remove once the program lets go.
+    kept: Mutex<Vec<PathBuf>>,
 }
 
 impl Current {
@@ -549,6 +586,7 @@ impl Current {
             limit: Mutex::new(limit),
             limiter: Arc::new(mdm_engine::limiter::Limiter::new(limit)),
             busy: AtomicBool::new(false),
+            kept: Mutex::new(Vec::new()),
         }
     }
 
@@ -588,6 +626,12 @@ impl Current {
     pub fn limiter(&self) -> Arc<mdm_engine::limiter::Limiter> {
         self.limiter.clone()
     }
+
+    /// The part files a player held as their stream ended ([`Current::kept`]), every one since
+    /// the download started: Preview's leftovers, to remove once it lets go.
+    pub fn kept(&self) -> Vec<PathBuf> {
+        self.kept.lock().unwrap().clone()
+    }
 }
 
 /// What the engine's part showed last: the streams' segments one after another, the
@@ -600,6 +644,9 @@ pub struct View {
     /// The address the stream under way comes from, as yt-dlp gave it (#795): the windows'
     /// "Address", the page being the web page it was obtained from.
     pub address: Option<Url>,
+    /// The stream under way in pieces, joined so far from its start (#2541): what Preview
+    /// plays. None for a stream that comes as one file, and once its pieces are all joined.
+    pub growing: Option<crate::pieces::Growing>,
 }
 
 /// How the engine's part of a run ended.
@@ -637,28 +684,42 @@ fn segments(sizes: &[Option<u64>], at: usize, now: &[SegmentView]) -> Vec<Segmen
     let mut offset = 0u64;
     for (i, size) in sizes.iter().enumerate() {
         let len = size.unwrap_or(0);
+        let end = offset.saturating_add(len);
         if i < at {
             out.push(SegmentView {
                 start: offset,
-                cursor: offset + len,
-                end: offset + len,
+                cursor: end,
+                end,
             });
         } else if i == at {
             out.extend(now.iter().map(|s| SegmentView {
-                start: offset + s.start,
-                cursor: offset + s.cursor,
-                end: offset + s.end,
+                start: offset.saturating_add(s.start),
+                cursor: offset.saturating_add(s.cursor),
+                end: offset.saturating_add(s.end),
             }));
         } else if len > 0 {
             out.push(SegmentView {
                 start: offset,
                 cursor: offset,
-                end: offset + len,
+                end,
             });
         }
-        offset += len;
+        offset = end;
     }
     out
+}
+
+/// The sizes of the streams before stream `i` (unknown ones as 0) and of them all (none while
+/// one is unknown), saturating like `Plan::total`: an estimate from an absurd length or a
+/// site's absurd size can't overflow the progress.
+fn sums(sizes: &[Option<u64>], i: usize) -> (u64, Option<u64>) {
+    let before = sizes[..i]
+        .iter()
+        .fold(0u64, |sum, s| sum.saturating_add(s.unwrap_or(0)));
+    let total = sizes
+        .iter()
+        .try_fold(0u64, |sum, s| s.map(|n| sum.saturating_add(n)));
+    (before, total)
 }
 
 /// Download `plan`'s streams with the engine, one after another, each over every connection it
@@ -780,6 +841,10 @@ enum Unlisted {
     Failed(String),
 }
 
+/// The most a playlist sent compressed may uncompress to: hours of pieces' addresses are a few
+/// megabytes.
+const PLAYLIST_MOST: usize = 64 << 20;
+
 /// The pieces of stream `s` (an HLS playlist fetched and read, DASH's as yt-dlp listed them),
 /// and the browser-like connection when the playlist only came on it (#1289: its site's bot
 /// check refused MDM's own connection; its pieces then start on it).
@@ -802,36 +867,33 @@ async fn list_pieces(
         .send()
         .await
         .map_err(|e| failed(e.to_string()))?;
-    let refused = !resp.status().is_success();
-    let (base, text, browser) = if refused
-        && browserlike::AVAILABLE
-        && browserlike::refuses_programs(resp.status(), resp.headers())
-    {
-        // Asked once more the way a browser connects, as a download's file is (#668).
-        let status = resp.status();
-        let refusal = || failed(format!("the server answered {status}"));
-        let b = Connection::new(opts, &s.url, &headers).map_err(|_| refusal())?;
-        let cancel = CancellationToken::new();
-        let mut answer = b
-            .get(s.url.clone(), headers, &cancel)
-            .await
-            .map_err(|_| refusal())?;
-        if !answer.status.is_success() {
-            return Err(refusal());
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| failed(e.to_string()))? {
-            body.extend_from_slice(&chunk);
-        }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        (answer.url.clone(), text, Some(b))
-    } else if refused {
-        return Err(failed(format!("the server answered {}", resp.status())));
-    } else {
+    let status = resp.status();
+    // Ok: the playlist; Err: refused the way a site's bot check refuses a program's connection.
+    let own = if status.is_success() {
         // Its pieces' addresses are taken from where it ended up, as hlsnative takes them.
         let base = resp.url().clone();
-        let text = resp.text().await.map_err(|e| failed(e.to_string()))?;
-        (base, text, None)
+        let page = web_page(resp.headers());
+        // Sent compressed though MDM's connection asks for no coding (#3430): uncompressed.
+        let codings = mdm_engine::coding::codings(resp.headers()).unwrap_or_default();
+        let body = resp.bytes().await.map_err(|e| failed(e.to_string()))?;
+        let body = crate::pieces::uncoded(body.to_vec(), &codings, PLAYLIST_MOST)
+            .map_err(|e| failed(format!("it {e}")))?;
+        let text = String::from_utf8_lossy(&body).into_owned();
+        match page && !is_playlist(&text) {
+            true => Err(format!("the server answered {status} with a web page")),
+            false => Ok((base, text)),
+        }
+    } else if refused_as_program(status, resp.headers()) {
+        Err(format!("the server answered {status}"))
+    } else {
+        return Err(failed(format!("the server answered {status}")));
+    };
+    let (base, text, browser) = match own {
+        Ok((base, text)) => (base, text, None),
+        Err(why) => {
+            let (base, text, b) = browser_playlist(s, opts, headers, &why).await?;
+            (base, text, Some(b))
+        }
     };
     let pieces = crate::pieces::hls(&text, &base, extra, extra_key).map_err(|e| match e {
         U::Live => Unlisted::Helper(Helper::Live),
@@ -840,6 +902,76 @@ async fn list_pieces(
         U::BadIv => Unlisted::Failed("the playlist gives a key a malformed IV".into()),
     })?;
     Ok((pieces, browser))
+}
+
+/// Whether `status` is how a site's bot check may refuse a program's connection to a stream
+/// (#3370): Cloudflare's challenge, Akamai's page, a 412 (`refuses_programs`), or a plain 403
+/// that says nothing of itself. Anything else (404, 500) is no bot check.
+fn refused_as_program(status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
+    status == reqwest::StatusCode::FORBIDDEN || browserlike::refuses_programs(status, headers)
+}
+
+/// An answer that is a web page (a bot check's challenge served as 200), by its type.
+fn web_page(headers: &HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"))
+}
+
+/// Whether `text` is an HLS playlist (its first line `#EXTM3U`, as hlsnative checks it).
+fn is_playlist(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#EXTM3U")
+}
+
+/// The playlist MDM's own connection was refused (`why`), asked once more the way a browser
+/// connects, as a download's file is (#668, #3370): where it ended up, its text, and that
+/// connection, which its pieces then go on. Refused that way too, or no such connection in this
+/// build (Windows 7's): the stream is yt-dlp's to download, as every stream was before MDM's
+/// engine took them ([`Helper::Refused`]).
+async fn browser_playlist(
+    s: &Stream,
+    opts: &mdm_engine::Options,
+    headers: HeaderMap,
+    why: &str,
+) -> Result<(Url, String, Connection), Unlisted> {
+    let refused =
+        |more: &str| Unlisted::Helper(Helper::Refused(format!("the playlist: {why}{more}")));
+    if !browserlike::AVAILABLE {
+        return Err(refused(""));
+    }
+    let as_browser = |e: mdm_engine::Error| refused(&format!("; the way a browser connects: {e}"));
+    let b = Connection::new(opts, &s.url, &headers).map_err(as_browser)?;
+    let cancel = CancellationToken::new();
+    let mut answer = b
+        .get(s.url.clone(), headers, &cancel)
+        .await
+        .map_err(as_browser)?;
+    if !answer.status.is_success() {
+        return Err(refused(&format!(
+            "; the way a browser connects too ({})",
+            answer.status
+        )));
+    }
+    let page = web_page(&answer.headers);
+    let mut body = Vec::new();
+    while let Some(chunk) = answer
+        .chunk()
+        .await
+        .map_err(|e| Unlisted::Failed(format!("the playlist: {e}")))?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() > PLAYLIST_MOST {
+            return Err(Unlisted::Failed("the playlist is too large".into()));
+        }
+    }
+    let text = String::from_utf8_lossy(&body).into_owned();
+    if page && !is_playlist(&text) {
+        return Err(refused("; a web page the way a browser connects too"));
+    }
+    Ok((answer.url.clone(), text, b))
 }
 
 /// Stream `i` of `plan`, in pieces: listed, downloaded several at once into its pieces' folder
@@ -903,13 +1035,12 @@ fn fetch_pieces(
         }
         known[i] = shared.total(n, s.size);
         let sizes = sizes(plan, known);
-        let before: u64 = sizes[..i].iter().map(|s| s.unwrap_or(0)).sum();
-        let total = sizes.iter().copied().sum::<Option<u64>>();
+        let (before, total) = sums(&sizes, i);
         let connections = shared.connections();
         let speed: u64 = connections.iter().map(|c| c.speed).sum();
         let here = shared.segments(known[i].unwrap_or(0));
         report.progress(
-            before + shared.downloaded(),
+            before.saturating_add(shared.downloaded()),
             total,
             speed as f64,
             View {
@@ -917,6 +1048,7 @@ fn fetch_pieces(
                 connections,
                 server: None,
                 address: Some(s.url.clone()),
+                growing: shared.growing(),
             },
         );
         if report.stopped() && !cancelled {
@@ -929,13 +1061,39 @@ fn fetch_pieces(
     for note in shared.take_notes() {
         report.note(format!("Format {}: {note}", s.format_id));
     }
+    if let Some(part) = shared.kept() {
+        current.kept.lock().unwrap().push(part);
+    }
+    // The stream's pieces no longer grow (joined, stopped or failed): nothing to Preview of it.
+    {
+        let sizes = sizes(plan, known);
+        let (before, total) = sums(&sizes, i);
+        report.progress(
+            before.saturating_add(shared.downloaded()),
+            total,
+            0.0,
+            View {
+                segments: segments(&sizes, i, &shared.segments(known[i].unwrap_or(0))),
+                connections: Vec::new(),
+                server: None,
+                address: Some(s.url.clone()),
+                growing: None,
+            },
+        );
+    }
     *current.pieces.lock().unwrap() = None;
     current.busy.store(false, Ordering::Release);
     match ended {
         Ok(crate::pieces::Ended::Done(size)) => {
             known[i] = Some(size);
+            // Pieces gone for good were skipped, as yt-dlp skips them (#3285): never silently.
+            let missing = shared.missing().len();
+            let joined = match missing {
+                0 => format!("{n} pieces"),
+                m => format!("{} of {n} pieces ({m} gone for good, skipped)", n - m),
+            };
             report.note(format!(
-                "Format {}: {n} pieces joined into {}",
+                "Format {}: {joined} joined into {}",
                 s.format_id,
                 s.path.display()
             ));
@@ -943,6 +1101,8 @@ fn fetch_pieces(
         }
         Ok(crate::pieces::Ended::Stopped) => Fetched::Stopped,
         Ok(crate::pieces::Ended::Failed(e)) => Fetched::Failed(e),
+        // Its first pieces refused both ways (#3370): yt-dlp's, as before 0.6.0.
+        Ok(crate::pieces::Ended::Refused(e)) => Fetched::Helper(Helper::Refused(e)),
         Err(_) => Fetched::Failed("the pieces stopped on an internal error".into()),
     }
 }
@@ -982,11 +1142,10 @@ fn follow(
             known[i] = s.size;
         }
         let sizes = sizes(plan, known);
-        let before: u64 = sizes[..i].iter().map(|s| s.unwrap_or(0)).sum();
-        let total = sizes.iter().copied().sum::<Option<u64>>();
+        let (before, total) = sums(&sizes, i);
         let speed: u64 = s.connections.iter().map(|c| c.speed).sum();
         report.progress(
-            before + s.downloaded,
+            before.saturating_add(s.downloaded),
             total,
             speed as f64,
             View {
@@ -994,6 +1153,7 @@ fn follow(
                 connections: s.connections.clone(),
                 server: s.server.clone(),
                 address: Some(plan.streams[i].url.clone()),
+                growing: None,
             },
         );
         if matches!(
@@ -1095,6 +1255,109 @@ mod tests {
         assert_eq!(p.total(), Some(u64::MAX));
     }
 
+    /// #2980: streams whose site says no size, only a bitrate, have one from the start (the
+    /// bitrate times the page's length, as the Download video window shows it), so the progress
+    /// has a total before the second stream begins; without a bitrate or a length, none.
+    #[test]
+    fn a_stream_known_by_its_bitrate_has_a_size_from_the_start() {
+        let v = json!({
+            "id": "x", "ext": "mp4", "format_id": "1+2", "filename": "/v/x.mp4",
+            "duration": 100.0,
+            "requested_formats": [
+                {"format_id": "1", "ext": "mp4", "protocol": "https", "tbr": 800.0,
+                 "url": "https://x.test/1"},
+                {"format_id": "2", "ext": "m4a", "protocol": "https", "abr": 128.0,
+                 "vcodec": "none", "url": "https://x.test/2"}
+            ]
+        });
+        let p = plan(&v).unwrap();
+        assert_eq!(p.streams[0].size, Some(10_000_000));
+        assert_eq!(p.streams[1].size, Some(1_600_000));
+        assert!(!p.streams[0].exact);
+        assert_eq!(p.total(), Some(11_600_000));
+        // A stream with a picture that says only its sound's rate: no size from that.
+        let mut muxed = v.clone();
+        muxed["requested_formats"][1]["vcodec"] = json!("avc1");
+        assert_eq!(
+            plan(&muxed).unwrap().streams[1].size,
+            None,
+            "abr of a picture's stream"
+        );
+        let mut none = v.clone();
+        none["duration"] = Value::Null;
+        assert_eq!(plan(&none).unwrap().total(), None, "no length");
+        let mut said = v;
+        said["requested_formats"][0]["filesize"] = json!(123);
+        assert_eq!(
+            plan(&said).unwrap().streams[0].size,
+            Some(123),
+            "the site's size first"
+        );
+    }
+
+    /// #2992 review: `abr` is the sound's rate alone, so only a format that is sound alone
+    /// (`vcodec` "none") takes its size from it; one with picture and only `abr` gets none (it
+    /// would be about a tenth of the real size), and `tbr` still counts for any format.
+    #[test]
+    fn only_sound_alone_takes_its_size_from_abr() {
+        let one = |f: Value| {
+            let mut v = json!({
+                "id": "x", "ext": "mp4", "format_id": "1", "filename": "/v/x.mp4",
+                "duration": 100.0, "protocol": "https", "url": "https://x.test/1"
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(f.as_object().unwrap().clone());
+            plan(&v).unwrap().streams[0].size
+        };
+        assert_eq!(
+            one(json!({"abr": 128.0, "vcodec": "none"})),
+            Some(1_600_000),
+            "sound alone"
+        );
+        assert_eq!(
+            one(json!({"abr": 128.0, "vcodec": "avc1.4d401f"})),
+            None,
+            "picture and sound, only abr"
+        );
+        assert_eq!(one(json!({"abr": 128.0})), None, "no vcodec, only abr");
+        assert_eq!(
+            one(json!({"tbr": 800.0, "abr": 128.0, "vcodec": "avc1.4d401f"})),
+            Some(10_000_000),
+            "tbr for a muxed format"
+        );
+    }
+
+    /// #2992 review: a format taken again by its id (`stream_of`, the part server's way) gets no
+    /// estimate, so its read-ahead hint rests only on a size the site gave.
+    #[test]
+    fn a_format_taken_again_has_no_estimate() {
+        let v = json!({
+            "id": "x", "ext": "mp4", "format_id": "1", "filename": "/v/x.mp4",
+            "duration": 100.0, "protocol": "https", "tbr": 800.0, "url": "https://x.test/1"
+        });
+        assert_eq!(plan(&v).unwrap().streams[0].size, Some(10_000_000));
+        let f = format_of(&v, "1").unwrap();
+        assert_eq!(stream_of(f).unwrap().size, None);
+    }
+
+    /// #2992 review: the progress's sums saturate like `Plan::total` (an absurd length or size
+    /// can't overflow them), and the segments' offsets with them.
+    #[test]
+    fn the_progress_sums_saturate() {
+        let sizes = [Some(u64::MAX - 1), Some(5), None];
+        assert_eq!(sums(&sizes, 2), (u64::MAX, None));
+        assert_eq!(sums(&sizes[..2], 1), (u64::MAX - 1, Some(u64::MAX)));
+        let now = [SegmentView {
+            start: 0,
+            cursor: 3,
+            end: 10,
+        }];
+        let seg = segments(&[Some(u64::MAX - 1), Some(20)], 1, &now);
+        assert_eq!(seg[1].start, u64::MAX - 1);
+        assert_eq!(seg[1].end, u64::MAX);
+    }
+
     #[test]
     fn a_merged_choice_is_its_streams_one_after_another() {
         let p = plan(&youtube()).unwrap();
@@ -1191,6 +1454,69 @@ mod tests {
         );
         assert!(!wait_until(None, &|n| said.borrow_mut().push(n), &|| false));
         assert_eq!(said.borrow().len(), 1);
+    }
+
+    /// #3370: a playlist refused to MDM's own connection with a plain 403 (no Cloudflare header
+    /// to tell a bot check by) is asked the way a browser connects, and its pieces go on that
+    /// connection; refused that way too, the stream is yt-dlp's. A playlist that isn't there
+    /// (404) is no bot check: it fails as before.
+    #[test]
+    fn a_playlist_a_bot_check_refuses_is_asked_as_a_browser_then_left_to_yt_dlp() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let lab = rt
+            .block_on(mdm_labserver::LabServer::start(Default::default()))
+            .unwrap();
+        let opts = mdm_engine::Options::default();
+        let list = |path: &str| {
+            let s = Stream {
+                format_id: "hls-720p".into(),
+                path: PathBuf::from("v.mp4"),
+                size: None,
+                exact: false,
+                url: Url::parse(&lab.url(path)).unwrap(),
+                headers: Vec::new(),
+                kind: Kind::Hls {
+                    extra: None,
+                    extra_key: None,
+                },
+                available_at: None,
+            };
+            match rt.block_on(list_pieces(&s, &opts)) {
+                Ok((pieces, browser)) => {
+                    format!(
+                        "{} pieces, browser-like {}",
+                        pieces.len(),
+                        browser.is_some()
+                    )
+                }
+                Err(Unlisted::Helper(h)) => format!("yt-dlp's: {h:?}"),
+                Err(Unlisted::Failed(e)) => format!("failed: {e}"),
+            }
+        };
+        let got = list("/hls/720p/index.m3u8?refuse_programs=403");
+        if browserlike::AVAILABLE {
+            assert_eq!(got, "3 pieces, browser-like true");
+        } else {
+            assert!(got.starts_with("yt-dlp's: Refused("), "{got}");
+        }
+        let got = list("/hls/720p/index.m3u8?refuse=403");
+        assert!(
+            got.starts_with("yt-dlp's: Refused(\"the playlist: the server answered 403 Forbidden"),
+            "{got}"
+        );
+        // The lab's refusal kept to one client's address (the Linux test machine's yt-dlp is let
+        // through): MDM's, here 127.0.0.1, is refused only when it is that address.
+        let got = list("/hls/720p/index.m3u8?refuse=403&refuse_from=127.0.0.1");
+        assert!(got.starts_with("yt-dlp's: Refused("), "{got}");
+        assert_eq!(
+            list("/hls/720p/index.m3u8?refuse=403&refuse_from=127.0.0.2"),
+            "3 pieces, browser-like false"
+        );
+        assert_eq!(
+            list("/hls/720p/gone.m3u8"),
+            "failed: the playlist: the server answered 404 Not Found"
+        );
+        assert_eq!(list("/hls/720p/index.m3u8"), "3 pieces, browser-like false");
     }
 
     #[test]

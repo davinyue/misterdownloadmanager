@@ -75,7 +75,7 @@ use mdm_ipc::extension::{FIREFOX_ID, STORE_ID, chromium_ids, store_id};
 
 /// Chrome's external extensions: an entry naming the store's extension makes Chrome offer it at
 /// its next start ("New extension added"), the user turning it on there. HKLM's is read from the
-/// 32-bit view on 64-bit Windows, hence /reg:32 (HKCU has one view). Helium reads it too, but
+/// 32-bit view on 64-bit Windows, so it is written there (HKCU has one view). Helium reads it too, but
 /// asks Google's address without the browser's version, and Google answers "no update": nothing
 /// is offered there (#685), the app's window opens the store's page in Helium instead.
 #[cfg(windows)]
@@ -100,6 +100,8 @@ struct Message {
     /// video's, or a file's for every host its download went through (#1540); an older
     /// extension sends none.
     cookie_jar: Vec<mdm_ipc::BrowserCookie>,
+    /// The Google account the tab's YouTube page used (`mdm_ipc::Command::google_account`).
+    google_account: Option<mdm_ipc::GoogleAccount>,
     user_agent: Option<String>,
     /// `navigator.userAgentData` brands: Brave and Opera name themselves there, not in the
     /// User-Agent; Firefox's forks add the name `runtime.getBrowserInfo` gives ("Zen").
@@ -185,6 +187,9 @@ struct Message {
     /// asked for it (#900), sent again with it and each of its pieces. An older extension sends
     /// none: the page is the stream's Referer then, as before.
     fetched_with: FetchedWith,
+    /// External subtitle tracks captured by the extension (network requests and `<track>` elements)
+    /// for `video` and `videoLookup`.
+    subs: Vec<SubIn>,
     /// The toolbar button's list of downloads (#1496): the newest the running app has. Under
     /// its own key, with no `url`: an older host refuses it without effect.
     recent: Option<mdm_ipc::RecentAsk>,
@@ -229,6 +234,46 @@ fn web_header(v: Option<&str>) -> Option<&str> {
     })
 }
 
+/// An external subtitle track sent by the extension (`Message::subs`).
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct SubIn {
+    url: String,
+    lang: Option<String>,
+    name: Option<String>,
+    ext: Option<String>,
+    referer: Option<String>,
+    origin: Option<String>,
+}
+
+/// Validates and bounds browser-captured external subtitles (`http(s)` URLs only, keeping
+/// local/network addresses allowed only when the page itself is local, capped at 32 entries).
+fn clean_subs(subs: &[SubIn], page: &str) -> Vec<mdm_ipc::ExternalSub> {
+    let field = |s: &Option<String>, max: usize| {
+        s.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| clean(v, max))
+    };
+    subs.iter()
+        .filter_map(|s| {
+            let url = web_header(Some(&s.url))?;
+            if !mdm_ipc::capture::web_target_allowed(url, page) {
+                return None;
+            }
+            Some(mdm_ipc::ExternalSub {
+                url: url.to_owned(),
+                lang: field(&s.lang, 32),
+                name: field(&s.name, 120),
+                ext: field(&s.ext, 12).map(|e| e.to_ascii_lowercase()),
+                referer: web_header(s.referer.as_deref()).map(str::to_owned),
+                origin: web_header(s.origin.as_deref()).map(str::to_owned),
+            })
+        })
+        .take(32)
+        .collect()
+}
+
 /// The quality menu's look-up: the video's page (as the button's click sends it), the video's
 /// own file or its stream's manifest when the page plays one (`src`), the page's title, the
 /// page's referrer, and the cookie store the tab is in (Firefox's containers).
@@ -240,6 +285,8 @@ struct LookupAsk {
     title: Option<String>,
     referrer: Option<String>,
     store_id: Option<String>,
+    /// The menu lists the picture without its sound too (#1735).
+    silent: bool,
 }
 
 /// The quality menu: how is the look-up of `token` going?
@@ -257,6 +304,10 @@ struct PickAsk {
     token: String,
     choice: usize,
     store_id: Option<String>,
+    sub_lang: Option<String>,
+    sub_auto: Option<bool>,
+    /// The menu's "Subtitles only" (#2731).
+    subs_only: bool,
 }
 
 /// A download the extension left to the browser: why (a `Declined` code, or `site-access`:
@@ -304,10 +355,16 @@ struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_off: Option<&'static str>,
     /// For `rules`: whether a .torrent is taken (Torrent settings → "Open magnet links and
-    /// .torrent files with Mister Download Manager", #1058); false, the extension leaves one to
-    /// the browser (`torrents`). A host before it doesn't say: the extension takes them as listed.
+    /// .torrent files with Mister Download Manager", #1058, or "Save .torrent links as a normal
+    /// download", #1958); false, the extension leaves one to the browser (`torrents`). A host
+    /// before it doesn't say: the extension takes them as listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     torrents: Option<bool>,
+    /// For `rules`: whether a plain click on a `magnet:` link is held for MDM (#2025): the
+    /// first switch alone (`CaptureRules::takes_magnets`). A host before it doesn't say: the
+    /// extension follows `torrents`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    magnets: Option<bool>,
     /// A download left to the browser by Options: which rule (a `Declined` code), for the
     /// extension to say (its popup).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,6 +506,7 @@ fn answer(m: Message, rules: &mdm_ipc::capture::CaptureRules) -> Reply {
             min_kb: Some(rules.capture_min_kb),
             capture_off: rules.capture_off(browser).map(|d| d.code()),
             torrents: Some(rules.takes_torrents()),
+            magnets: Some(rules.takes_magnets()),
             video_lookup: Some(true),
             ..Default::default()
         };
@@ -693,8 +751,10 @@ fn video_command(
         origin,
         cookies: m.cookies.clone().filter(|c| !c.is_empty()),
         cookie_jar: m.cookie_jar.clone(),
+        google_account: google_account(&m.google_account),
         user_agent: m.user_agent.clone(),
         private: m.private,
+        external_subs: clean_subs(&m.subs, &m.url),
         ..Default::default()
     })
 }
@@ -771,6 +831,7 @@ fn menu_command(
                     address: src.unwrap_or_else(|| l.page.clone()),
                     title,
                     store_id: store(&l.store_id),
+                    silent: l.silent,
                 }),
                 // The page it was picked on (#607): a stream's address is often signed for each
                 // load of it, so the app knows the same video picked again by its page.
@@ -779,8 +840,10 @@ fn menu_command(
                 origin,
                 cookies: m.cookies.clone().filter(|c| !c.is_empty()),
                 cookie_jar: m.cookie_jar.clone(),
+                google_account: google_account(&m.google_account),
                 user_agent: m.user_agent.clone(),
                 private: m.private,
+                external_subs: clean_subs(&m.subs, &l.page),
                 ..Default::default()
             }
         }
@@ -798,6 +861,16 @@ fn menu_command(
                     token: token(&p.token).ok_or(lookup::USE_WINDOW)?,
                     choice: p.choice,
                     store_id: store(&p.store_id),
+                    // Empty kept: the menu's "None" chip (no subtitles), not "not asked"
+                    // (Options' subtitles).
+                    sub_lang: p
+                        .sub_lang
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.len() <= 64)
+                        .map(str::to_owned),
+                    sub_auto: p.sub_auto,
+                    subs_only: p.subs_only,
                 }),
                 private: m.private,
                 ..Default::default()
@@ -1131,6 +1204,29 @@ fn write_message(w: &mut impl Write, json: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+/// The Google account a YouTube tab used, kept only when yt-dlp wouldn't pick it by itself
+/// (not the first one's own channel) and its page id can't break the header it goes in.
+fn google_account(a: &Option<mdm_ipc::GoogleAccount>) -> Option<mdm_ipc::GoogleAccount> {
+    let a = a.as_ref()?;
+    let page_id = a
+        .page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    if page_id
+        .as_deref()
+        .is_some_and(|p| p.len() > 64 || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    let a = mdm_ipc::GoogleAccount {
+        auth_user: a.auth_user,
+        page_id,
+    };
+    (a.chosen() && a.auth_user < 100).then_some(a)
+}
+
 fn to_command(m: Message) -> mdm_ipc::Command {
     let some = |s: Option<String>| s.filter(|s| !s.is_empty());
     // The browser's file name, without its folder; none when it is only the address's guess.
@@ -1334,9 +1430,18 @@ fn start_detached(app: &std::path::Path) -> io::Result<std::process::Child> {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // The browser's own libraries, not the app's: Vivaldi preloads its libffmpeg.so in all
+        // it starts, and the system ffmpeg MDM runs crashed with it (#3212).
+        for var in BROWSER_LOADER_VARS {
+            cmd.env_remove(var);
+        }
     }
     cmd.spawn()
 }
+
+/// Loader variables a browser sets for itself that the app it starts must not inherit (#3212).
+#[cfg(unix)]
+const BROWSER_LOADER_VARS: [&str; 2] = ["LD_PRELOAD", "LD_AUDIT"];
 
 fn exe_dir() -> Result<PathBuf, String> {
     std::env::current_exe()
@@ -1484,52 +1589,55 @@ fn own_manifest(family: Family) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Windows: a registry entry's path as reg.exe takes it (`HKCU\…`, `HKLM\…`) in `view`, and the
-/// switch that picks the computer's 32-bit view (#1688; the 64-bit one is reg.exe's own). In a
+/// Windows: where `view`'s `key` is (HKCU, or HKLM in its 32-bit or 64-bit view, #1688). In a
 /// test registry (`mdm_ipc::browsers::test_registry`), that test's keys under HKCU instead.
 #[cfg(windows)]
-fn reg_path(view: RegView, key: &str) -> (String, Option<&'static str>) {
-    let place = mdm_ipc::browsers::reg_place(view, key, test_registry().as_deref());
+fn reg_place(view: RegView, key: &str) -> mdm_ipc::browsers::RegPlace {
+    mdm_ipc::browsers::reg_place(view, key, test_registry().as_deref())
+}
+
+/// Windows: `place` as regedit names it, for messages.
+#[cfg(windows)]
+fn reg_shown(place: &mdm_ipc::browsers::RegPlace) -> String {
     let root = if place.machine { "HKLM" } else { "HKCU" };
-    let switch = (place.view == Some(RegView::Machine32)).then_some("/reg:32");
-    (format!(r"{root}\{}", place.key), switch)
+    let view = if place.view == Some(RegView::Machine32) {
+        " (32-bit view)"
+    } else {
+        ""
+    };
+    format!(r"{root}\{}{view}", place.key)
 }
 
 /// Windows: what `view`'s entry under `key` (`<key>\HOST_NAME`) says, when there is one.
 #[cfg(windows)]
 fn reg_value(view: RegView, key: &str) -> Option<String> {
-    let entry = format!(r"{key}\{HOST_NAME}");
-    win32::reg_string(&mdm_ipc::browsers::reg_place(
-        view,
-        &entry,
-        test_registry().as_deref(),
-    ))
+    win32::reg_string(&reg_place(view, &format!(r"{key}\{HOST_NAME}")))
 }
 
-/// Windows: reg.exe's `args` (its command first) with `path` after the command, and its view's
-/// switch last.
+/// Windows: set the string value `name` (None: the default one) of the key at `place`, through
+/// the registry's own calls (win32::reg_set: never reg.exe, which a policy can turn off).
 #[cfg(windows)]
-fn reg_at(args: &[&str], (path, switch): &(String, Option<&'static str>)) -> Result<(), String> {
-    let mut all = vec![args[0], path.as_str()];
-    all.extend_from_slice(&args[1..]);
-    all.extend(*switch);
-    reg(&all)
+fn reg_set(
+    place: &mdm_ipc::browsers::RegPlace,
+    name: Option<&str>,
+    value: &str,
+) -> Result<(), String> {
+    win32::reg_set(place, name, value).map_err(|e| format!("{}: {e}", reg_shown(place)))
+}
+
+/// Windows: remove the key at `place`, when it is there.
+#[cfg(windows)]
+fn reg_remove(place: &mdm_ipc::browsers::RegPlace) -> Result<(), String> {
+    win32::reg_remove(place).map_err(|e| format!("{}: {e}", reg_shown(place)))
 }
 
 /// Windows: point `view`'s (HKCU, or HKLM's) entry under `key` at `manifest`.
 #[cfg(windows)]
 fn reg_point(view: RegView, key: &str, manifest: &std::path::Path) -> Result<(), String> {
-    reg_at(
-        &[
-            "add",
-            "/ve",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &manifest.display().to_string(),
-            "/f",
-        ],
-        &reg_path(view, &format!(r"{key}\{HOST_NAME}")),
+    reg_set(
+        &reg_place(view, &format!(r"{key}\{HOST_NAME}")),
+        None,
+        &manifest.display().to_string(),
     )
 }
 
@@ -1546,7 +1654,7 @@ fn clear_32_bit(key: &str, manifest: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     let entry = format!(r"{key}\{HOST_NAME}");
-    reg_at(&["delete", "/f"], &reg_path(RegView::Machine32, &entry))?;
+    reg_remove(&reg_place(RegView::Machine32, &entry))?;
     println!(
         r"{}: {value}, removed (the browsers read it before {})",
         RegView::Machine32.shown(&entry),
@@ -1580,19 +1688,11 @@ fn register(all_users: bool) -> Result<(), String> {
         } else {
             RegView::User
         };
-        let (path, _) = reg_path(view, &format!(r"{CHROME_EXTERNAL_KEY}\{id}"));
-        reg(&[
-            "add",
-            &path,
-            "/v",
-            "update_url",
-            "/t",
-            "REG_SZ",
-            "/d",
+        reg_set(
+            &reg_place(view, &format!(r"{CHROME_EXTERNAL_KEY}\{id}")),
+            Some("update_url"),
             mdm_ipc::extension::STORE_UPDATE_URL,
-            "/f",
-            "/reg:32",
-        ])?;
+        )?;
     }
     println!(
         "registered {HOST_NAME} for Chrome, Edge, Brave, Helium and the other Chromium browsers \
@@ -1639,7 +1739,7 @@ fn repair() -> Result<(), String> {
                 }
             }
             Repair::Clear => {
-                reg_at(&["delete", "/f"], &reg_path(RegView::User, &entry))?;
+                reg_remove(&reg_place(RegView::User, &entry))?;
                 println!(r"HKCU\{entry}: {user:?}, removed (the computer's works)");
             }
         }
@@ -1661,7 +1761,7 @@ fn unregister(all_users: bool) -> Result<(), String> {
     let dir = exe_dir()?;
     for (key, family) in WINDOWS_HOST_KEYS {
         let entry = format!(r"{key}\{HOST_NAME}");
-        let _ = reg_at(&["delete", "/f"], &reg_path(view, &entry));
+        let _ = reg_remove(&reg_place(view, &entry));
         // #1688: and the computer's 32-bit one, when it names this copy's manifest.
         let manifest = dir.join(match family {
             Family::Chromium => format!("{HOST_NAME}.json"),
@@ -1671,7 +1771,7 @@ fn unregister(all_users: bool) -> Result<(), String> {
             && reg_value(RegView::Machine32, key)
                 .is_some_and(|v| mdm_ipc::browsers::names_manifest(&v, &manifest))
         {
-            let _ = reg_at(&["delete", "/f"], &reg_path(RegView::Machine32, &entry));
+            let _ = reg_remove(&reg_place(RegView::Machine32, &entry));
         }
     }
     let external = if all_users {
@@ -1679,25 +1779,14 @@ fn unregister(all_users: bool) -> Result<(), String> {
     } else {
         RegView::User
     };
-    let (path, _) = reg_path(external, &format!(r"{CHROME_EXTERNAL_KEY}\{STORE_ID}"));
-    let _ = reg(&["delete", &path, "/f", "/reg:32"]);
+    let _ = reg_remove(&reg_place(
+        external,
+        &format!(r"{CHROME_EXTERNAL_KEY}\{STORE_ID}"),
+    ));
     let _ = std::fs::remove_file(dir.join(format!("{HOST_NAME}.json")));
     let _ = std::fs::remove_file(dir.join(format!("{HOST_NAME}.firefox.json")));
     println!("unregistered {HOST_NAME}");
     Ok(())
-}
-
-#[cfg(windows)]
-fn reg(args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("reg")
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
 }
 
 /// Linux and macOS: the folders the browsers there read host manifests from, for one user (in
@@ -2049,13 +2138,14 @@ mod tests {
         assert_eq!(bundle_of(std::path::Path::new("/usr/bin/nmhost")), None);
     }
 
-    /// The Chrome Web Store's copy and the app folder's (unpacked) both connect, and both are
-    /// served: the manifest's allowed_origins and the host's own caller check agree.
+    /// The Chrome Web Store's copy, Edge Add-ons' and the app folder's (unpacked) all connect,
+    /// and all are served: the manifest's allowed_origins and the host's own caller check agree.
     #[test]
     fn store_and_unpacked_extensions_both_allowed() {
         let manifest = chromium_manifest(&this_program().unwrap());
         for id in [
             "ejoleppdfgjdndddcjoehopknmlglojp",
+            "hboeebimpjfagammfmiepdadlgmoddag",
             "oogbclbbninliongijffeeggalppliok",
         ] {
             let o = format!("chrome-extension://{id}/");
@@ -2071,6 +2161,18 @@ mod tests {
         assert!(!our_caller(&[
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()
         ]));
+    }
+
+    /// The copy from Microsoft Edge Add-ons (its own ID, given by the store) is let in by the
+    /// manifest every Chromium browser reads, and served by the host itself.
+    #[test]
+    fn edge_addons_copy_allowed_and_served() {
+        let o = "chrome-extension://hboeebimpjfagammfmiepdadlgmoddag/".to_owned();
+        let manifest = chromium_manifest(&this_program().unwrap());
+        let origins = manifest["allowed_origins"].as_array().unwrap();
+        assert!(origins.contains(&serde_json::json!(o)), "{manifest}");
+        assert!(our_caller(std::slice::from_ref(&o)), "{o} refused");
+        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
     }
 
     #[test]
@@ -2155,6 +2257,31 @@ mod tests {
         assert!(verdict(&page, &rules).is_ok());
         rules.advanced_integration = false;
         assert!(verdict(&page, &rules).is_ok());
+        // #1958: Save .torrent links as a normal download hands browser .torrent links to MDM
+        // even when Torrent settings' file/magnet handler switch is off.
+        let mut torrent_rules = mdm_ipc::capture::CaptureRules {
+            torrent_handler: Some(false),
+            ..Default::default()
+        };
+        let tmsg = msg("https://x.org/f/ubuntu.torrent", "ubuntu.torrent");
+        let hello = || Message {
+            hello: true,
+            user_agent: tmsg.user_agent.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            verdict(&tmsg, &torrent_rules),
+            Err(mdm_ipc::capture::Declined::Torrents)
+        );
+        assert_eq!(answer(hello(), &torrent_rules).torrents, Some(false));
+        assert_eq!(answer(hello(), &torrent_rules).magnets, Some(false));
+        torrent_rules.torrent_save_file = true;
+        assert!(verdict(&tmsg, &torrent_rules).is_ok());
+        assert_eq!(answer(hello(), &torrent_rules).torrents, Some(true));
+        // Handler off, save on: a magnet link stays with the browser (the user's own program).
+        assert_eq!(answer(hello(), &torrent_rules).magnets, Some(false));
+        torrent_rules.torrent_handler = Some(true);
+        assert_eq!(answer(hello(), &torrent_rules).magnets, Some(true));
     }
 
     #[test]
@@ -2457,6 +2584,50 @@ mod tests {
         }
     }
 
+    /// The Google account a YouTube tab used (the extension's `googleAccount`) goes with the
+    /// menu's look-up and the window's click alike: another signed-in account than the first, or
+    /// a brand channel, which yt-dlp would never pick by itself. The first account's own channel
+    /// adds nothing; a page id that could break the header it goes in drops the whole account.
+    #[test]
+    fn a_youtube_tabs_google_account_goes_with_its_video() {
+        let rules = mdm_ipc::capture::CaptureRules::default();
+        let page = "https://www.youtube.com/watch?v=2s8ryZpSkwc";
+        let lookup = |extra: &str| -> mdm_ipc::Command {
+            let m: Message =
+                serde_json::from_str(&format!(r#"{{"videoLookup":{{"page":"{page}"}}{extra}}}"#))
+                    .unwrap();
+            menu_command(MenuAsk::Lookup, &m, &rules, "").unwrap()
+        };
+        let click = |extra: &str| -> mdm_ipc::Command {
+            let m: Message =
+                serde_json::from_str(&format!(r#"{{"video":true,"url":"{page}"{extra}}}"#))
+                    .unwrap();
+            video_command(&m, &rules, "").unwrap()
+        };
+        let account = |auth_user, page_id: Option<&str>| {
+            Some(mdm_ipc::GoogleAccount {
+                auth_user,
+                page_id: page_id.map(str::to_owned),
+            })
+        };
+        for (extra, want) in [
+            (r#","googleAccount":{"authUser":3}"#, account(3, None)),
+            (
+                r#","googleAccount":{"authUser":0,"pageId":"113456789012345678901"}"#,
+                account(0, Some("113456789012345678901")),
+            ),
+            (r#","googleAccount":{"authUser":0}"#, None),
+            (
+                r#","googleAccount":{"authUser":1,"pageId":"1\r\nX-Evil: 1"}"#,
+                None,
+            ),
+            ("", None),
+        ] {
+            assert_eq!(lookup(extra).google_account, want, "{extra}");
+            assert_eq!(click(extra).google_account, want, "{extra}");
+        }
+    }
+
     /// The quality menu's three messages, as the extension sends them (camelCase, no `url` of
     /// their own), become the app's questions, each with `startup` (an older app opens nothing).
     #[test]
@@ -2479,6 +2650,7 @@ mod tests {
                 address: "https://cdn.test/v/master.m3u8?sig=1".into(),
                 title: Some("A talk about download managers".into()),
                 store_id: Some("firefox-container-2".into()),
+                silent: false,
             }),
             "the video's own stream, with its page's title"
         );
@@ -2513,7 +2685,15 @@ mod tests {
         assert_eq!(ask.address, "https://videos.test/watch?v=1");
         assert_eq!(ask.title.as_deref(), Some("A talk"));
         assert_eq!(ask.store_id, None);
+        assert!(!ask.silent, "an older extension asks for no picture alone");
         assert_eq!(cmd.referer.as_deref(), Some("https://search.test/"));
+        // #1735: a newer one asks for the picture without its sound too.
+        let silent: Message = serde_json::from_str(
+            r#"{"videoLookup":{"page":"https://videos.test/watch?v=1","silent":true}}"#,
+        )
+        .unwrap();
+        let cmd = menu_command(MenuAsk::Lookup, &silent, &rules, browser(&silent)).unwrap();
+        assert!(cmd.video_lookup.unwrap().silent);
         // A long title is cut.
         let long = Message {
             video_lookup: Some(LookupAsk {
@@ -2545,9 +2725,108 @@ mod tests {
                 token: "abc".into(),
                 choice: 2,
                 store_id: Some("firefox-private".into()),
+                sub_lang: None,
+                sub_auto: None,
+                subs_only: false,
             })
         );
         assert!(cmd.private && cmd.startup && cmd.wants_reply());
+        // Subtitles on video, videoLookup and subLang/subAuto on videoPick.
+        let with_subs: Message = serde_json::from_str(
+            r#"{
+                "video": true,
+                "url": "https://videos.test/watch",
+                "src": "https://cdn.test/master.m3u8",
+                "subs": [
+                    {"url": "https://cdn.test/tr.vtt", "lang": "tr", "name": "Türkçe", "ext": "VTT", "referer": "https://videos.test/"},
+                    {"url": "javascript:alert(1)", "lang": "en"},
+                    {"url": "https://cdn.test/bad url.srt", "lang": "de"},
+                    {"url": "http://127.0.0.1:8080/secret.vtt", "lang": "en"},
+                    {"url": "http://localhost/local.vtt", "lang": "en"},
+                    {"url": "http://192.168.1.2/lan.vtt", "lang": "en"},
+                    {"url": "http://[::1]/loop.vtt", "lang": "en"},
+                    {"url": "http://169.254.169.254/latest.vtt", "lang": "en"},
+                    {"url": "http://0.0.0.0/any.vtt", "lang": "en"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let sub_cmd = video_command(&with_subs, &rules, browser(&with_subs)).unwrap();
+        assert_eq!(sub_cmd.external_subs.len(), 1);
+        assert_eq!(sub_cmd.external_subs[0].url, "https://cdn.test/tr.vtt");
+        assert_eq!(sub_cmd.external_subs[0].lang.as_deref(), Some("tr"));
+        assert_eq!(sub_cmd.external_subs[0].ext.as_deref(), Some("vtt"));
+        // A local page may capture local subtitles (e.g. the lab server).
+        let local_subs: Message = serde_json::from_str(
+            r#"{
+                "video": true,
+                "url": "http://127.0.0.1:8765/watch",
+                "subs": [{"url": "http://127.0.0.1:8765/tr.vtt", "lang": "tr"}]
+            }"#,
+        )
+        .unwrap();
+        let local_cmd = video_command(&local_subs, &rules, browser(&local_subs)).unwrap();
+        assert_eq!(local_cmd.external_subs.len(), 1);
+        assert_eq!(
+            local_cmd.external_subs[0].url,
+            "http://127.0.0.1:8765/tr.vtt"
+        );
+        let mut many_subs = Vec::new();
+        for i in 0..40 {
+            many_subs.push(SubIn {
+                url: format!("https://cdn.test/{i}.vtt"),
+                ..Default::default()
+            });
+        }
+        let capped = Message {
+            video_lookup: Some(LookupAsk {
+                page: "https://videos.test/w".into(),
+                ..Default::default()
+            }),
+            subs: many_subs,
+            ..Default::default()
+        };
+        let cap_cmd = menu_command(MenuAsk::Lookup, &capped, &rules, "").unwrap();
+        assert_eq!(cap_cmd.external_subs.len(), 32);
+        let pick_sub: Message = serde_json::from_str(
+            r#"{"videoPick":{"token":"abc","choice":0,"subLang":"ext:0","subAuto":false}}"#,
+        )
+        .unwrap();
+        let pick_cmd = menu_command(MenuAsk::Pick, &pick_sub, &rules, "").unwrap();
+        assert_eq!(
+            pick_cmd.video_pick,
+            Some(mdm_ipc::VideoPick {
+                token: "abc".into(),
+                choice: 0,
+                store_id: None,
+                sub_lang: Some("ext:0".into()),
+                sub_auto: Some(false),
+                subs_only: false,
+            })
+        );
+        // The menu's Subtitles only (#2731): passed on as asked, its place beyond every list.
+        let subs_only: Message = serde_json::from_str(
+            r#"{"videoPick":{"token":"abc","choice":1048576,"subsOnly":true}}"#,
+        )
+        .unwrap();
+        let cmd = menu_command(MenuAsk::Pick, &subs_only, &rules, "").unwrap();
+        assert!(cmd.video_pick.is_some_and(|p| p.subs_only
+            && p.sub_lang.is_none()
+            && p.choice == mdm_ipc::SUBS_ONLY_CHOICE));
+        // The menu's subtitle chips: "None" (an empty subLang) reaches the app as no subtitles,
+        // not as nothing asked (which saves Options' subtitles); a language trimmed; an
+        // overlong one dropped.
+        let sub = |lang: &str| {
+            let m: Message = serde_json::from_value(serde_json::json!(
+                { "videoPick": { "token": "abc", "choice": 0, "subLang": lang } }
+            ))
+            .unwrap();
+            let cmd = menu_command(MenuAsk::Pick, &m, &rules, "").unwrap();
+            cmd.video_pick.unwrap().sub_lang
+        };
+        assert_eq!(sub(""), Some(String::new()), "None");
+        assert_eq!(sub(" de "), Some("de".to_owned()));
+        assert_eq!(sub(&"x".repeat(65)), None);
         // No token: answered without asking the app.
         let blank: Message = serde_json::from_str(r#"{"videoPoll":{"token":" "}}"#).unwrap();
         assert_eq!(

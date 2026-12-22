@@ -59,6 +59,15 @@ struct Handler {
     heard: AtomicBool,
 }
 
+/// The app has said something to this process's monitor ([`heard`]).
+static HEARD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app has said something to the monitor: from then on its connection's end tells
+/// when it is gone, and nothing needs to look at it (#3542).
+pub fn heard() -> bool {
+    HEARD.load(Ordering::Acquire)
+}
+
 impl Handler {
     fn send(&self, e: Event) {
         if let Ok(tx) = self.events.lock() {
@@ -124,6 +133,7 @@ impl minidumper::ServerHandler for Handler {
 
     fn on_message(&self, kind: u32, buffer: Vec<u8>) {
         self.heard.store(true, Ordering::Release);
+        HEARD.store(true, Ordering::Release);
         let recovered = kind == crate::protocol::kind::RECOVERED;
         if let Ok(mut n) = self.notes.lock() {
             n.take(kind, &buffer);
@@ -163,17 +173,31 @@ impl minidumper::ServerHandler for Handler {
 }
 
 /// Serve the app's socket until it disconnects, sending what happens to `events`. Blocks: run it
-/// on a thread of its own.
-pub fn serve(socket: &Path, data: &Path, events: Sender<Event>) -> Result<(), String> {
-    // A socket file left by an earlier run of the same pid would refuse the new one.
-    let _ = std::fs::remove_file(socket);
-    let mut server = minidumper::Server::with_name(minidumper::SocketName::Path(socket))
-        .map_err(|e| e.to_string())?;
+/// on a thread of its own. `parent`: the app's process. Where Windows has no Unix domain sockets
+/// (Windows 7 and 8.x, Windows 10 before 1803: #2649), the app is served on 127.0.0.1 instead
+/// (`loopback`), with the same messages.
+pub fn serve(socket: &Path, data: &Path, parent: u32, events: Sender<Event>) -> Result<(), String> {
     let handler = Handler {
         dir: crashes_dir(data),
         notes: Mutex::new(Notes::default()),
         events: Mutex::new(events),
         heard: AtomicBool::new(false),
+    };
+    #[cfg(windows)]
+    if crate::loopback::forced() {
+        return crate::loopback::serve(socket, Some(parent), Box::new(handler));
+    }
+    #[cfg(not(windows))]
+    let _ = parent;
+    // A socket file left by an earlier run of the same pid would refuse the new one.
+    let _ = std::fs::remove_file(socket);
+    let mut server = match minidumper::Server::with_name(minidumper::SocketName::Path(socket)) {
+        Ok(server) => server,
+        #[cfg(windows)]
+        Err(e) if crate::loopback::unsupported(&e) => {
+            return crate::loopback::serve(socket, Some(parent), Box::new(handler));
+        }
+        Err(e) => return Err(e.to_string()),
     };
     let shutdown = AtomicBool::new(false);
     let result = server
@@ -199,7 +223,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let served = {
             let socket = socket.clone();
-            std::thread::spawn(move || serve(&socket, &data, tx))
+            std::thread::spawn(move || serve(&socket, &data, std::process::id(), tx))
         };
         let connect = || {
             let limit = Instant::now() + Duration::from_secs(10);
@@ -226,6 +250,68 @@ mod tests {
         drop(app);
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Event::Gone { clean, .. }) => assert!(clean, "the app's clean exit was lost"),
+            other => panic!("the app's leaving wasn't seen: {other:?}"),
+        }
+        served.join().unwrap().unwrap();
+    }
+
+    /// #3542: an idle monitor waits for the app instead of waking to look. minidumper's server
+    /// woke every 10 ms (about 100 times a second); its thread now sleeps until the app says
+    /// something. Linux, where /proc counts a thread's wake-ups (its context switches).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_monitor_waits_without_waking() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("idle.sock");
+        let data = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let served = {
+            let socket = socket.clone();
+            std::thread::Builder::new()
+                .name("idle-serve".into())
+                .spawn(move || serve(&socket, &data, std::process::id(), tx))
+                .unwrap()
+        };
+        let limit = Instant::now() + Duration::from_secs(10);
+        let app = loop {
+            match minidumper::Client::with_name(minidumper::SocketName::Path(&socket)) {
+                Ok(c) => break c,
+                Err(e) if Instant::now() > limit => panic!("the monitor never listened: {e}"),
+                // sleep-ok: until the monitor listens, bounded by 10 s
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        app.ping().unwrap();
+        // The serving thread's context switches so far, by its name.
+        let switches = || -> u64 {
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+                if comm.trim() != "idle-serve" {
+                    continue;
+                }
+                let status = std::fs::read_to_string(task.path().join("status")).unwrap();
+                return status
+                    .lines()
+                    .filter(|l| l.contains("ctxt_switches:"))
+                    .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
+                    .sum();
+            }
+            panic!("no thread named idle-serve");
+        };
+        let before = switches();
+        // sleep-ok: the idle time measured (nothing happens in it, by design)
+        std::thread::sleep(Duration::from_secs(2));
+        let woke = switches() - before;
+        println!("an idle monitor's thread woke {woke} times in 2 s");
+        assert!(woke < 10, "an idle monitor woke {woke} times in 2 s");
+        // Still answering at once, and gone with the app.
+        app.ping().expect("the monitor still answers");
+        app.send_message(crate::protocol::kind::CLEAN, b"null")
+            .unwrap();
+        app.ping().unwrap();
+        drop(app);
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Event::Gone { clean, .. }) => assert!(clean),
             other => panic!("the app's leaving wasn't seen: {other:?}"),
         }
         served.join().unwrap().unwrap();

@@ -149,7 +149,7 @@ const GALLERY: &str = concat!(
 );
 
 /// `/page?title=TEXT&link=PATH&files=N&pathlen=L&images=1&video=PATH|1&w=&h=&muted_loop=1&iframe=1&shadow=1&several=N&audio=PATH|1&
-/// hls=1&dash=1&drm=1&hls2=1&dash2=1&hlsg=SITE&csp=strict`: a web page with what the browser
+/// hls=1&hlssubs=1&dash=1&drm=1&hls2=1&dash2=1&hlsg=SITE&csp=strict`: a web page with what the browser
 /// extension acts on (see `HELP`).
 pub(crate) async fn page(RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
     let pairs = pairs(q);
@@ -173,6 +173,7 @@ pub(crate) async fn page(RawQuery(q): RawQuery, headers: HeaderMap) -> Response 
     // A player for each stream asked for, in this order.
     let mut streams: Vec<(&str, &str)> = [
         ("hls", "/hls/master.m3u8"),
+        ("hlssubs", "/hls/subs.m3u8"),
         ("dash", "/dash/manifest.mpd"),
         ("drm", "/dash/protected.mpd"),
         ("hls2", "/hls2/playlist?id=lab"),
@@ -563,6 +564,33 @@ pub(crate) async fn feed() -> Response {
         body += "</article>";
     }
     body += "</main><script src=/assets/feed.js></script>";
+    html(body)
+}
+
+/// `/ytmini`: a watch page marked up as YouTube marks its player, as far as the video button reads
+/// it (#2652): the player (`#movie_player`, `html5-video-player`) in the page, and an empty
+/// miniplayer element (`ytd-miniplayer`) in a corner. `mini(true)` moves the player into it,
+/// marked `ytp-player-minimized`, as YouTube does when one browses on; `mini(false)` opens it back
+/// into the full player (`<body data-mini>` says which). It plays the lab's own clip: nothing of
+/// YouTube's.
+pub(crate) async fn ytmini() -> Response {
+    let mut body = head("labserver miniplayer");
+    body += "<style>ytd-app,ytd-watch-flexy,ytd-miniplayer{display:block}\
+             #player-container{width:640px;height:360px;margin:40px}\
+             ytd-miniplayer{position:fixed;right:16px;bottom:16px;width:400px;height:225px}\
+             ytd-miniplayer[hidden]{display:none}#mini-container{width:100%;height:100%}\
+             .html5-video-player,.html5-video-container,video{display:block;width:100%;height:100%}</style>\
+             <ytd-app><ytd-watch-flexy><div id=player-container>\
+             <div id=movie_player class=html5-video-player><div class=html5-video-container>";
+    body += &video_tag("player", DEFAULT_VIDEO, (640, 360), false);
+    body += "</div></div></div></ytd-watch-flexy>\
+             <ytd-miniplayer hidden><div id=mini-container></div></ytd-miniplayer></ytd-app>\
+             <script>function mini(on){const p=document.getElementById('movie_player');\
+             document.getElementById(on?'mini-container':'player-container').append(p);\
+             p.classList.toggle('ytp-player-minimized',on);\
+             document.querySelector('ytd-miniplayer').hidden=!on;\
+             document.body.dataset.mini=String(on);return on}\
+             document.body.dataset.mini='false'</script>";
     html(body)
 }
 
