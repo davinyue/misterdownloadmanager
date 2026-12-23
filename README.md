@@ -410,7 +410,10 @@ right-to-left window.
 **On every device**
 
 - **On your phone**: MDM for Android has its own interface, its own browser with an ad blocker, and
-  sends videos and downloads to MDM ([docs](docs/android-browser.md)). Control MDM on your computer
+  sends videos and downloads to MDM, and link sites' Click'n'Load buttons too if you turn that on
+  (after 0.6.1; not in the Google Play version) ([docs](docs/android-browser.md)). It takes the
+  downloads of phone browsers that hand them to another app, such as Kiwi and Firefox (after 0.6.1)
+  ([how](docs/android.md#downloads-from-your-browser)). Control MDM on your computer
   from a phone's browser, or **Send to** another MDM on your network
   ([how](docs/remote-control.md#send-downloads-to-a-phone-or-another-computer)).
 - **On a server**: run it without a window on a NAS (Docker, Unraid) ([how](docs/server.md)).
@@ -566,13 +569,10 @@ pieces fit.
 MDM is young: the engine, the main window and the browser integration are solid on Windows and
 Linux, and some corners are still "good enough for now".
 
-- **Translations are machine-made, and you can fix them on
-  [Weblate](https://hosted.weblate.org/projects/mister-download-manager/).** Every language's texts
-  are there in your browser: machine translations show as Translated and checked ones as
-  Approved, so rewrite a poor one or approve a good one, and Weblate sends the changes here as a
-  pull request. Rows marked `#, machine` in [`i18n/`](i18n) wait for a native speaker;
-  a pull request on the catalog works too ([how](docs/languages.md)). Malay's menus, toolbar and
-  download-list columns have been reviewed by a native speaker.
+- **Translations are machine-made, and you can fix them.** Each language's texts are in one file,
+  `i18n/<code>.tsv`: rows marked `#, machine` in [`i18n/`](i18n) wait for a native speaker. Fix a
+  row and send a pull request, or open an issue with the better wording ([how](docs/languages.md)).
+  Malay's menus, toolbar and download-list columns have been reviewed by a native speaker.
 - Not yet: code signing. The macOS builds are untested; on Linux, screen readers (Orca) and
   Flatpak browsers aren't supported yet.
 
