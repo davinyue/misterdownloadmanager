@@ -2794,11 +2794,13 @@ function meansNothing(name) {
   const [stem, ext] = splitExtension(name);
   return !ext || isScriptName(name) || looksHashed(stem);
 }
-// A hash or a random token, not words (#345, #2730): 24 characters or more of letters, digits and
-// `=`, at most two `-` or `_`; hex digits only, or letters of which fewer than one in four is a
-// vowel (base64). Words carry vowels, so a long name run together (`MicrosoftEdgeEnterpriseX64`)
-// stays a name. The engine's `naming::looks_hashed` is the same test.
+// A hash or a random token, not words (#345, #2730, #3949): a standard UUID (`8-4-4-4-12` hex
+// digits, any case), or 24 characters or more of letters, digits and `=`, at most two `-` or `_`;
+// hex digits only, or letters of which fewer than one in four is a vowel (base64). Words carry
+// vowels, so a long name run together (`MicrosoftEdgeEnterpriseX64`) stays a name. The engine's
+// `naming::looks_hashed` is the same test.
 function looksHashed(stem) {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stem)) return true;
   if (!(stem.length >= 24 && /^[A-Za-z0-9=_-]+$/.test(stem) && (stem.match(/[-_]/g) || []).length <= 2)) return false;
   const core = stem.replace(/[^A-Za-z0-9]/g, "");
   if (/^[0-9A-Fa-f]+$/.test(core)) return true;
@@ -4263,17 +4265,36 @@ if (FIREFOX && ext.webRequest && ext.webRequest.onHeadersReceived) {
 
 // ---- right-click menus -------------------------------------------------------------------
 
-// Created at install and update (removed first: they persist, and a second create fails), in
-// the browser's language (_locales, from the app's catalogs by tools/extension/locales.py).
-function createMenus() {
-  ext.contextMenus.removeAll(() => {
+// The entries persist. Rebuild them on install, update or a change in the popup (#4039).
+// Only the latest choice may add entries back if two switches change in quick succession.
+const MENU_DEFAULTS = { menuLink: true, menuSelected: true, menuAll: true };
+let menuRevision = 0;
+async function createMenus() {
+  const revision = ++menuRevision;
+  const show = await ext.storage.local.get(MENU_DEFAULTS);
+  if (revision !== menuRevision) return;
+  const rebuild = () => {
+    if (revision !== menuRevision) return;
     const add = (id, contexts, key) =>
       ext.contextMenus.create({ id, title: t(key), contexts }, () => void ext.runtime.lastError);
-    add("mdm-link", ["link", "video", "audio", "image"], "menu");
-    add("mdm-selected", ["selection"], "menu_selected");
-    add("mdm-all", ["page"], "menu_all");
-  });
+    if (show.menuLink) add("mdm-link", ["link", "video", "audio", "image"], "menu");
+    if (show.menuSelected) add("mdm-selected", ["selection"], "menu_selected");
+    if (show.menuAll) add("mdm-all", ["page"], "menu_all");
+  };
+  // Chrome before 123 takes a callback. The browser.* API returns a promise.
+  if (globalThis.browser) {
+    await ext.contextMenus.removeAll();
+    rebuild();
+  } else {
+    ext.contextMenus.removeAll(rebuild);
+  }
 }
+
+ext.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && Object.keys(MENU_DEFAULTS).some((key) => changes[key])) {
+    createMenus().catch(() => {});
+  }
+});
 
 // The links in the page (all of them, or those in the selection), collected in the page. Magnet
 // links come too (#2676): Link grabber lists them beside the web links, each torrent once.
@@ -4777,7 +4798,7 @@ ext.contextMenus.onClicked.addListener((info, tab) => awake(menuClicked(info, ta
 // ---- install, start, the toolbar popup ------------------------------------------------------
 
 ext.runtime.onInstalled.addListener(async (details) => {
-  createMenus();
+  createMenus().catch(() => {});
   // Hello: the app learns the extension is there (its offer window says Connected).
   const r = await refreshRules();
   if (details.reason === "install" && !r) {

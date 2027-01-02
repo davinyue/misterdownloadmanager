@@ -839,6 +839,57 @@ const ok = (what) => {
   ok("installed without the app: the help page, the menus");
 }
 
+// #4039: the three right-click entries are independent. Hiding them leaves capture alone.
+for (const firefox of [false, true]) {
+  const { api, calls, listeners, store } = fakeApi({ firefox });
+  const menus = new Map();
+  const pending = [];
+  api.contextMenus.removeAll = firefox ? () => new Promise((done) => pending.push(done)) : (done) => pending.push(done);
+  api.contextMenus.create = (item, done) => {
+    menus.set(item.id, [...item.contexts]);
+    done();
+  };
+  const flush = async () => {
+    await settle();
+    for (const done of pending.splice(0)) {
+      menus.clear();
+      done();
+    }
+    await Promise.resolve();
+  };
+  store.menuAll = false;
+  load(api, firefox);
+  await listeners.installed({ reason: "update" });
+  await flush();
+  assert.deepEqual([...menus.keys()], ["mdm-link", "mdm-selected"], "an update keeps the choice");
+  const entries = [
+    ["menuLink", "mdm-link", ["link", "video", "audio", "image"]],
+    ["menuSelected", "mdm-selected", ["selection"]],
+    ["menuAll", "mdm-all", ["page"]],
+  ];
+  for (let mask = 0; mask < 8; mask++) {
+    await api.storage.local.set(Object.fromEntries(entries.map(([key], i) => [key, Boolean(mask & (1 << i))])));
+    await flush();
+    assert.deepEqual([...menus], entries.filter(([key]) => store[key]).map(([, id, where]) => [id, where]), `menu choices ${mask}`);
+    if (mask === 0) {
+      const item = { id: 1, url: "https://files.test/a.zip", filename: "a.zip" };
+      if (firefox) listeners.created(item);
+      else listeners.determining(item, () => {});
+      await settle();
+      assert.ok(natives(calls).some((m) => m.url === item.url), "automatic capture still works");
+    }
+  }
+  await api.storage.local.set({ menuLink: false });
+  await api.storage.local.set({ menuSelected: false });
+  await flush();
+  assert.deepEqual([...menus.keys()], ["mdm-all"], "two changes while the first clear is pending");
+  listeners.storageChanged({ menuAll: { newValue: false } }, "session");
+  await api.storage.local.set({ mdmDebug: false });
+  await settle();
+  assert.equal(pending.length, 0, "unrelated settings leave the browser's menu alone");
+  ok("the browser's right-click menu follows each choice and keeps it on update");
+}
+
 // A form's download: posted again by the app with the same body (it can't be a GET).
 {
   const { api, calls, listeners } = fakeApi({ firefox: false });
@@ -1467,6 +1518,15 @@ ok("a pre-release add-on nudges only an app older than the latest release");
   assert.equal(own.nameGuessed, undefined, "a name of its own stays");
   assert.equal(own.title, undefined, "no title needed");
   assert.equal(own.filename, "Real Film (2024).mkv");
+  // A canonical UUID (8-4-4-4-12 hex digits) is a random token too (#3949).
+  const uuid = "f87443ad-d031-48e2-8944-f532e6acd05f";
+  const uuidOffered = await offered({ url: urlOf(uuid), finalUrl: urlOf(uuid), filename: `${uuid}.mkv`, mime: "video/x-matroska", tabId: 5 });
+  assert.equal(uuidOffered.nameGuessed, true, "a UUID is only the address's guess");
+  assert.equal(uuidOffered.title, "The Real Film", "the page's title goes with a UUID");
+  const nearUuid = "f87443ad-d031-48e2-8944-f532e6acd05g";
+  const nearOffered = await offered({ url: "https://cdn.test/v/get/8.mkv", finalUrl: "https://cdn.test/v/get/8.mkv", filename: `${nearUuid}.mkv`, mime: "video/x-matroska", tabId: 5 });
+  assert.equal(nearOffered.nameGuessed, undefined, "non-hex hyphenated name stays a name");
+  assert.equal(nearOffered.title, undefined, "no title for a non-UUID name");
   ok("#2715 a hash-named browser download is named by its page's title");
 }
 

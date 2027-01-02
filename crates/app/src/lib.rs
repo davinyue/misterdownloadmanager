@@ -543,6 +543,8 @@ pub fn can_start_in_tray() -> bool {
 
 /// The desktop program (`main.rs`).
 pub fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    mdm_ipc::restore_env();
     // Setup's check that MDM can run here (#2544): before anything of the app starts, so it
     // opens no window and never touches the data folder.
     if selfcheck::asked() {
@@ -1000,13 +1002,8 @@ fn app() -> eframe::Result {
         )));
         // The look-ups the command channel answered and answers, the window's too.
         app.borrow_mut().share_lookups(menu);
-        // MDM started itself again after its graphics device was lost (renderer.rs
-        // `start_again`, #2278): the downloads the last copy ran go on.
-        // Shared as running until the first tick starts them: a copy that ends before then
-        // hands them on again.
-        let interrupted = interrupted::take();
-        interrupted::share_running(interrupted.iter().copied());
-        app.borrow_mut().resume_at_start(interrupted);
+        // The downloads running at exit, or at a graphics reset (renderer.rs `start_again`).
+        app.borrow_mut().resume_at_start(interrupted::take());
         // The session's end saves as an Exit saves, and MDM ends. Windows (shut down, restart,
         // sign out, an installer's Restart Manager): before Windows is answered. Linux (logout,
         // shutdown): logind's SIGTERM at the next frame (`Shared::logic`, heard since the start:
